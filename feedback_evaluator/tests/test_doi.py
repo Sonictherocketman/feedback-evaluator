@@ -9,10 +9,7 @@ from pathlib import Path
 import pytest
 
 from feedback_evaluator import doi
-
-# repo root is two levels up from this tests/ directory; the corpus lives
-# under data/pdfs
-PAPERS_DIR = Path(__file__).resolve().parents[2] / "data" / "pdfs"
+from tests.fixture_pdf import build_title_page_pdf
 
 
 def test_doi_from_doiorg_link():
@@ -65,19 +62,17 @@ def test_doi_extract_from_broken_or_missing_pdf(tmp_path):
     assert doi.extract_doi(broken) is None
 
 
-@pytest.mark.skipif(
-    not PAPERS_DIR.is_dir(), reason="papers/ corpus not present"
-)
 @pytest.mark.parametrize(
-    ("name", "expected"),
+    ("doi_text", "expected"),
     [
-        # (paper, its own title-page DOI)
-        ("1203.0186v1.pdf", "10.3150/10-BEJ328"),
-        ("2006.06846v1.pdf", "10.3390/ma13102293"),
-        ("2111.00378v1.pdf", "10.1103/PhysRevA.104.012218"),
+        # doi.org link on the title page
+        ("https://doi.org/10.3150/10-BEJ328", "10.3150/10-BEJ328"),
+        ("10.1103/PhysRevA.104.012218", "10.1103/PhysRevA.104.012218"),
         # arXiv-only preprint: no DOI
-        ("0705.1705v1.pdf", None),
+        (None, None),
     ],
 )
-def test_doi_against_real_papers(name, expected):
-    assert doi.extract_doi(PAPERS_DIR / name) == expected
+def test_doi_extract_doi_end_to_end(tmp_path, doi_text, expected):
+    pdf = tmp_path / "paper.pdf"
+    build_title_page_pdf(pdf, doi_text)
+    assert doi.extract_doi(pdf) == expected

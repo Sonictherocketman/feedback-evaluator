@@ -1,0 +1,17 @@
+claude-agent-sdk
+anyio
+httpx
+numpy
+PyYAML
+pypdf
+fonttools
+
+[dev]
+pytest
+pytest-cov
+black
+semgrep
+
+[test]
+pytest
+pytest-cov
