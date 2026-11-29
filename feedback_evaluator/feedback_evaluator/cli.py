@@ -1,8 +1,12 @@
-"""``feedback_evaluator`` — CLI dispatcher for the pipeline.
+"""``feedback_evaluator`` — CLI dispatcher for the four compute stages.
 
-Stages: extract -> eval -> embed -> compare. All path options are
-relative to the current directory; the Makefile drives the stages with
-repo-root paths (data/pdfs, data/text, data/feedback, ...).
+Stage order (the Makefile drives these with repo-root paths):
+
+    annotate -> (extract) -> eval -> embed -> compare
+
+All path options are relative to the current working directory;
+``mkdir -p`` the output directory before ``eval``/``annotate`` if the
+pipeline's stage ordering has not already made it.
 """
 
 from __future__ import annotations
@@ -11,28 +15,71 @@ import argparse
 import os
 from pathlib import Path
 
-from . import compare, embedding, evaluator, extract
+from . import annotate, compare, embedding, evaluator, extract
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="feedback_evaluator",
-        description="Evaluate papers with a Claude Code agent, embed the "
-        "feedback units, and compare the embeddings.",
+        description="Clean the sampled catalog, evaluate papers with a "
+        "Claude Code agent, embed the feedback units, and compare the "
+        "embeddings.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    # Annotate
+
+    a = sub.add_parser(
+        "annotate",
+        help="S2-enrich and SCImago-match the expanded rows, then "
+        "normalize them into the annotated catalog",
+    )
+    a.add_argument(
+        "--papers",
+        type=Path,
+        required=True,
+        help="the expanded rows JSONL (one row per version, from the "
+        "cleaning scripts: it carries chain id / version / "
+        "chain_position / chain_length / pdf_path)",
+    )
+    a.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="where to write the annotated catalog JSONL",
+    )
+    a.add_argument(
+        "--journals",
+        type=Path,
+        default=None,
+        help="tidied SCImago journals JSONL (the venue join); without this, "
+        "the SCImago venue fields stay null",
+    )
+    a.add_argument(
+        "--citescore",
+        type=Path,
+        default=None,
+        help="tidied CiteScore JSONL (a second, independent venue join); "
+        "without this, the CiteScore venue fields stay null",
+    )
+    a.add_argument(
+        "--no-s2",
+        action="store_true",
+        help="skip the (network) Semantic Scholar lookup; the citation "
+        "count / venue stay null",
+    )
+
     # Extract
 
-    x = sub.add_parser(
-        "extract", help="convert PDFs to text (papers/*.pdf -> text dir)"
-    )
+    x = sub.add_parser("extract", help="convert papers/*.pdf -> text/*.txt")
     x.add_argument("--papers-dir", type=Path, default=Path("papers"))
     x.add_argument("--text-dir", type=Path, default=Path("text"))
 
     # Eval
 
-    e = sub.add_parser("eval", help="run agent evaluations on papers/")
+    e = sub.add_parser(
+        "eval", help="run agent evaluations (one session per (paper, prompt))"
+    )
     e.add_argument("--papers-dir", type=Path, default=Path("papers"))
     e.add_argument(
         "--system",
@@ -48,24 +95,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     e.add_argument("--feedback-dir", type=Path, default=Path("feedback"))
     e.add_argument(
-        "--data-catalog",
+        "--annotated",
         type=Path,
         default=None,
-        help="S2-enriched data catalogue JSONL (arxiv + S2 + pdf links), "
-        "joined by pdf filename for doi/citations; optional",
+        help="the annotated catalog JSONL (the join source for "
+        "doi/citations/journal); null when omitted, in which case the "
+        "PDF's own doi is scanned and every metadata field is null",
     )
     e.add_argument(
         "--text-dir",
         type=Path,
         default=None,
         help="directory of extracted paper texts; a paper is passed as "
-        "text when <text-dir>/<file>.txt exists, else as the PDF",
+        "text when <text-dir>/<stem>.txt exists, else as the PDF",
     )
     e.add_argument(
         "--model",
         default=None,
-        help="tier alias sonnet/opus/haiku (default $CLAUDE_MODEL "
-        f"or sonnet)",
+        help="tier alias sonnet/opus/haiku (default $CLAUDE_MODEL or sonnet)",
     )
     e.add_argument(
         "--resume",
@@ -100,8 +147,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument(
         "--model",
         default=None,
-        help="embedding model name (default $EMBED_MODEL; "
-        "empty = server default)",
+        help="embedding model name (default $EMBED_MODEL; empty = server "
+        "default)",
     )
     b.add_argument("--batch-size", type=int, default=128)
 
@@ -117,7 +164,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--out-dir", type=Path, default=Path("results"))
     c.add_argument(
-        "--within-papers", action="store_true", help="only within-paper pairs"
+        "--within-papers",
+        action="store_true",
+        help="only within-paper pairs",
     )
     return p
 
@@ -132,6 +181,15 @@ def _env(key: str, default: str = "") -> str:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
+    if args.command == "annotate":
+        return annotate.run(
+            papers=args.papers,
+            out=args.out,
+            journals=args.journals,
+            citescore=args.citescore,
+            use_s2=not args.no_s2,
+        )
+
     if args.command == "extract":
         return extract.run(papers_dir=args.papers_dir, text_dir=args.text_dir)
 
@@ -141,7 +199,7 @@ def main(argv=None) -> int:
             system=args.system,
             catalog=args.catalog,
             feedback_dir=args.feedback_dir,
-            data_catalog=args.data_catalog,
+            annotated_catalog=args.annotated,
             text_dir=args.text_dir,
             model=args.model,
             resume=args.resume,

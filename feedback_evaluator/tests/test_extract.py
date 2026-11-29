@@ -4,10 +4,28 @@ from pathlib import Path
 
 from feedback_evaluator import extract
 
-# small, fast real PDF in the corpus (used as the only fixture that
-# needs to be a real PDF)
-PAPERS_DIR = Path(__file__).resolve().parents[2] / "data" / "pdfs"
-SMALL_PDF = PAPERS_DIR / "1410.6612v1.pdf"
+# A tiny real PDF, generated in tests/fixture_pdf.py (a few text-heavy
+# pages, no compression, so pypdf reads it fast). Used as the only
+# fixture that needs to be a real PDF; kept out of the corpus so the
+# suite stays hermetic.
+SMALL_PDF_NAME = "fixture-small.pdf"
+
+
+def _fixture_pdf() -> Path:
+    from pathlib import Path
+
+    fixture = Path(__file__).resolve().parent / SMALL_PDF_NAME
+    if not fixture.is_file():
+        from tests.fixture_pdf import build_fixture_pdf
+
+        build_fixture_pdf(fixture)
+    return fixture
+
+
+def _copy_fixture(papers: Path) -> Path:
+    src = _fixture_pdf()
+    shutil.copy(src, papers / src.name)
+    return papers / src.name
 
 
 def test_merge_pages_drops_blank_and_page_top_repeats():
@@ -39,11 +57,11 @@ def test_run_extracts_and_skips(tmp_path):
     papers.mkdir()
     text = tmp_path / "text"
     text.mkdir()
-    shutil.copy(SMALL_PDF, papers / SMALL_PDF.name)
+    pdf = _copy_fixture(papers)
 
     rc = extract.run(papers_dir=papers, text_dir=text)
     assert rc == 0
-    out = text / f"{SMALL_PDF.stem}.txt"
+    out = text / f"{pdf.stem}.txt"
     assert out.is_file() and out.stat().st_size > 1000
 
     # second run: nothing to do
@@ -69,12 +87,12 @@ def test_run_salvages_pages_that_fail(tmp_path, monkeypatch):
     papers.mkdir()
     text = tmp_path / "text"
     text.mkdir()
-    shutil.copy(SMALL_PDF, papers / SMALL_PDF.name)
+    pdf = _copy_fixture(papers)
 
     lines: list[str] = []
     assert extract.run(papers_dir=papers, text_dir=text, out=lines.append) == 0
     assert any("dropped" in line for line in lines)
-    assert (text / f"{SMALL_PDF.stem}.txt").stat().st_size > 1000
+    assert (text / f"{pdf.stem}.txt").stat().st_size > 1000
 
 
 def test_run_fails_on_bad_pdf(tmp_path):
@@ -95,8 +113,8 @@ def test_run_dirs(tmp_path):
     empty = tmp_path / "empty"
     empty.mkdir()
     assert extract.run(papers_dir=empty, text_dir=text) == 1
-    # text dir missing (extract no longer creates it)
+    # text dir missing (extract does not create it: the Makefile mkdirs)
     papers = tmp_path / "papers"
     papers.mkdir()
-    shutil.copy(SMALL_PDF, papers / SMALL_PDF.name)
+    _copy_fixture(papers)
     assert extract.run(papers_dir=papers, text_dir=tmp_path / "no_text") == 1

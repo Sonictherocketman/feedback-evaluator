@@ -1,23 +1,21 @@
 """``feedback_evaluator extract`` — turn the paper PDFs into plain text.
 
-Each PDF in ``papers/`` becomes ``papers/text/<paper>.txt`` so the eval
-stage can pass the model a text file instead of the raw PDF. Text layer
-only: figures are dropped and equations survive as far as the PDF's
-encoding allows (Unicode where available, ASCII where not). Papers whose
-text file already exists and is non-empty are skipped, so the stage is
-resumable and cheap to re-run.
+Each PDF in ``papers/`` becomes ``text/<paper>.txt`` so the eval stage
+can hand the agent a text file instead of the raw PDF. Text layer only:
+figures are dropped, and equations survive as far as the PDF's encoding
+allows. Papers whose text file already exists and is non-empty are
+skipped, so the stage is resumable and cheap to re-run.
 """
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 from pypdf import PdfReader
 
-from .common import write_text_atomic
+from .common import quiet_pypdf, write_text_atomic
 
-logging.getLogger("pypdf").setLevel(logging.ERROR)  # quiet font warnings
+quiet_pypdf()  # quiet pypdf's font warnings (shared with doi)
 
 
 def merge_pages(pages: list[str]) -> str:
@@ -50,7 +48,12 @@ def extract_pdf_text(path: Path) -> tuple[str, int]:
     return merge_pages(pages), skipped
 
 
-def run(*, papers_dir, text_dir, out=print, **_) -> int:
+def run(
+    *,
+    papers_dir,
+    text_dir,
+    out=print,
+) -> int:
     """Convert every PDF in *papers_dir* to **text_dir**. 0 on success,
     1 if any PDF failed."""
     papers_dir = Path(papers_dir)
@@ -86,8 +89,8 @@ def run(*, papers_dir, text_dir, out=print, **_) -> int:
         write_text_atomic(dest, text)
         if dropped_pages:
             out(
-                f"[warn] {pdf.name} -> text/{dest.name} ({len(text)} chars, "
-                f"dropped {dropped_pages} page(s))"
+                f"[warn] {pdf.name} -> text/{dest.name} "
+                f"({len(text)} chars, dropped {dropped_pages} page(s))"
             )
             degraded += 1
         else:

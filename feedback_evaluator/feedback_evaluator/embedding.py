@@ -1,27 +1,21 @@
 """``feedback_evaluator embed`` — turn evaluations into vectors.
 
-Reads ``feedback/evaluations.jsonl`` (the per-prompt records `eval`
-writes as it goes — one record per (paper, prompt), the unit of
-evaluation) and embeds each record's feedback text against a
-configurable embedding server. The human-readable ``feedback/*.md``
-files are rendered for reference only; embed never reads them.
+Reads ``feedback/evaluations.jsonl`` (one record per (paper, prompt), the
+unit of evaluation) and embeds each record's feedback text against a
+configurable embedding server. One record per evaluation is stored in
+``embeddings/embeddings.jsonl``, carrying the unit's scores and the
+paper's citations so ``compare`` can compute per-pair impact without a
+second lookup; plus ``embeddings/manifest.json`` as a run summary.
 
-One record per evaluation is stored in
-``embeddings/embeddings.jsonl``; each keeps its paper, feedback_id,
-scores and citations, so every vector aliases back to its source —
-plus an ``embeddings/manifest.json`` run summary.
-
-The server speaks the OpenAI-compatible protocol:
-``POST <base>/embeddings {"model": ..., "input": [texts...]}``
--> ``{"data": [{"index": i, "embedding": [...]}, ...]}``
-Works with Ollama, vLLM, LM Studio, Groq, etc. Bearer auth is sent only
-when an API key is provided.
+The server speaks the OpenAI-compatible protocol
+(``POST <base>/embeddings {"model": ..., "input": [texts...]}``) and
+works with Ollama, vLLM, LM Studio, etc.
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from itertools import islice
 from pathlib import Path
 
@@ -30,38 +24,15 @@ import httpx
 from .common import (
     dump_json,
     dump_jsonl,
-    iter_jsonl,
+    read_jsonl,
     utc_now_iso,
     write_text_atomic,
 )
+from .schema import EmbeddingRecord  # noqa: F401  re-export for tests
 
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_RETRIES = 5
-
-
-@dataclass(frozen=True)
-class EmbeddingRecord:
-    """One stored vector, aliasable back to its source evaluation.
-
-    Carries the unit's scores and the paper's citations so
-    ``compare`` can compute per-pair impact metrics without second
-    lookups.
-    """
-
-    id: str  # "<paper_id>#<feedback_id>"
-    paper: str  # the paper_id (paper file stem)
-    feedback_id: str
-    prompt_id: str | None  # the catalogue prompt this unit answered
-    doi: str | None
-    text: str  # the feedback body sent to the server
-    originality_score: float | int | None
-    overall_paper_score: float | int | None
-    impact_score: float | int | None
-    citations: int | None
-    model: str
-    dim: int
-    vector: list[float]
 
 
 def unit_records(path: Path) -> list[dict]:
@@ -72,7 +43,7 @@ def unit_records(path: Path) -> list[dict]:
     """
     rows: list[dict] = []
     seen: set[str] = set()
-    for row in iter_jsonl(path):
+    for row in read_jsonl(path):
         feedback_id = row.get("feedback_id")
         if feedback_id and feedback_id not in seen:
             seen.add(feedback_id)
@@ -111,34 +82,32 @@ def embed_batch(
                 vectors[item["index"]] = item["embedding"]
             if len(vectors) != len(texts):
                 raise KeyError(
-                    f"server returned {len(vectors)} vectors for "
-                    f"{len(texts)} texts"
+                    f"server returned {len(vectors)} vectors for {len(texts)} texts"
                 )
             return vectors
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
-            # Retryable: 429 rate-limit or 5xx.
             if code < 500 and code != 429:
-                raise  # 4xx → fail fast
+                raise  # 4xx -> fail fast
             if attempt >= max_retries - 1:
                 raise RuntimeError(
-                    f"embedding failed after {max_retries} tries: " f"{exc}"
+                    f"embedding failed after {max_retries} tries: {exc}"
                 ) from exc
             delay = min(2**attempt, 30)
             print(
-                f"  retry {attempt + 1}/{max_retries} in " f"{delay}s: {exc}",
+                f"  retry {attempt + 1}/{max_retries} in {delay}s: {exc}",
                 flush=True,
             )
             time.sleep(delay)
         except httpx.TransportError as exc:
-            # Connection/timeout issues are transient: retry like 429/5xx.
+            # connection/timeout issues are transient: retry like 429/5xx
             if attempt >= max_retries - 1:
                 raise RuntimeError(
-                    f"embedding failed after " f"{max_retries} tries: {exc}"
+                    f"embedding failed after {max_retries} tries"
                 ) from exc
             delay = min(2**attempt, 30)
             print(
-                f"  retry {attempt + 1}/{max_retries} in " f"{delay}s: {exc}",
+                f"  retry {attempt + 1}/{max_retries} in {delay}s: {exc}",
                 flush=True,
             )
             time.sleep(delay)
@@ -201,6 +170,12 @@ def run(
                             overall_paper_score=row.get("overall_paper_score"),
                             impact_score=row.get("impact_score"),
                             citations=row.get("citations"),
+                            journal=row.get("journal"),
+                            journal_sjr=row.get("journal_sjr"),
+                            journal_sjr_quartile=row.get(
+                                "journal_sjr_quartile"
+                            ),
+                            journal_category=row.get("journal_category"),
                             model=model,
                             dim=len(vector),
                             vector=vector,
@@ -219,9 +194,10 @@ def run(
         units_per_paper[record.paper] = (
             units_per_paper.get(record.paper, 0) + 1
         )
+
     write_text_atomic(
         out_dir / "embeddings.jsonl",
-        dump_jsonl(asdict(record) for record in all_records),
+        dump_jsonl(asdict(r) for r in all_records),
     )
     manifest = {
         "created_at": utc_now_iso(),
@@ -235,8 +211,7 @@ def run(
     }
     write_text_atomic(out_dir / "manifest.json", dump_json(manifest))
     print(
-        f"\nWrote {len(all_records)} embeddings "
-        f"(dim={all_records[0].dim}) to {out_dir / 'embeddings.jsonl'}"
+        f"\nWrote {len(all_records)} embeddings (dim={all_records[0].dim}) "
+        f"to {out_dir / 'embeddings.jsonl'}"
     )
-    print(f"Manifest at {out_dir / 'manifest.json'}")
     return 0

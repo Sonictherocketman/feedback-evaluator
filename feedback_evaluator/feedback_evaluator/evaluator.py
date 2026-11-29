@@ -1,14 +1,17 @@
-"""``feedback_evaluator eval`` — critique papers with Claude Code agent sessions.
+"""``feedback_evaluator eval`` — critique papers with agent sessions.
 
-Each (paper, prompt) pair is evaluated by a full Claude Code agent session
-driven by the Claude Agent SDK. The system prompt comes from
-``prompts/system.md`` and the question prompts from the YAML catalogue
-``prompts/catalog.yaml``. The agent reads the paper itself (PDFs included)
-and ends its reply with a fenced ```json block of three scores.
+Each (paper, prompt) pair is evaluated by one agent session. The system
+prompt comes from a markdown file; the question prompts from a YAML
+catalogue. The agent reads the paper itself (text extraction preferred,
+else the PDF) and ends its reply with a fenced ```` ```json ```` block of
+three scores.
 
-Outputs: ``feedback/<paper>.md`` (one ``## [feedback_id]`` section per
-prompt) and ``results/evaluations.jsonl`` (one record per completed pair,
-keyed by paper_id / prompt_id / feedback_id, with the three scores).
+``eval`` joins each paper to its *annotated catalog* row by the paper's
+file stem (``<chain><version>``) to stamp the record with doi /
+citations / the SCImago journal fields. That row is the single source of
+venue and impact metadata, produced by the cleaning scripts + ``annotate``
+— ``eval`` never re-derives it and never calls a network service here, so
+this stage is pure compute over already-prepared data.
 """
 
 from __future__ import annotations
@@ -18,8 +21,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import anyio
@@ -34,18 +36,19 @@ from claude_agent_sdk import (
 
 from .common import (
     append_jsonl,
-    discover_papers,
+    coerce_float,
+    coerce_int,
+    dump_jsonl,
     is_number,
-    iter_jsonl,
+    read_jsonl,
     utc_now_iso,
     write_text_atomic,
 )
 from .doi import extract_doi
+from .schema import EvaluationRecord, SCORE_KEYS
 
 DEFAULT_MODEL = "sonnet"
 
-#: The three scored dimensions, in output order.
-SCORE_KEYS = ("originality_score", "overall_paper_score", "impact_score")
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
@@ -56,26 +59,6 @@ class Prompt:
     id: str
     title: str
     prompt: str
-
-
-@dataclass
-class EvaluationRecord:
-    """One (paper, prompt) result, as stored in evaluations.jsonl."""
-
-    paper_id: str
-    doi: str | None
-    prompt_id: str
-    feedback_id: str
-    feedback: str
-    originality_score: float | int | None
-    overall_paper_score: float | int | None
-    impact_score: float | int | None
-    prompt_title: str | None
-    model: str
-    created_at: str
-    citations: int | None = None  # the paper's citation count (S2)
-    warnings: list[str] = field(default_factory=list)
-    format_issues: list[dict] = field(default_factory=list)
 
 
 def load_system_prompt(path: Path) -> str:
@@ -89,9 +72,9 @@ def load_system_prompt(path: Path) -> str:
 
 
 def load_catalog(path: Path) -> list[Prompt]:
-    """YAML catalogue -> prompts. Entries are {id, title, prompt} mappings
-    or bare strings (auto-ID'd by 1-based position: first -> P01). Ids must
-    be unique."""
+    """YAML catalogue -> prompts. Entries are `{id, title, prompt}`
+    mappings or bare strings (auto-ID'd by 1-based position: first ->
+    P01). Ids must be unique."""
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"prompt catalogue not found: {path}")
@@ -105,77 +88,108 @@ def load_catalog(path: Path) -> list[Prompt]:
 
     prompts: list[Prompt] = []
     for position, item in enumerate(data, start=1):
-        if isinstance(item, (str, Mapping)):
-            prompt = _prompt_from_entry(item, position)
-            if prompt is not None:
-                prompts.append(prompt)
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                prompts.append(Prompt(f"P{position:02d}", text[:60], text))
+        elif isinstance(item, dict):
+            if not isinstance(item.get("prompt"), str):
+                raise ValueError(
+                    f"catalogue entry {position} is missing a string "
+                    f"'prompt' field"
+                )
+            prompts.append(
+                Prompt(
+                    id=str(item.get("id") or f"P{position:02d}"),
+                    title=str(item.get("title") or item["prompt"][:60]),
+                    prompt=item["prompt"],
+                )
+            )
         else:
             raise ValueError(
-                f"catalogue entry {position} must be a mapping "
-                "with a string 'prompt' key, or a string"
+                f"catalogue entry {position} must be a mapping with a "
+                "string 'prompt' key, or a string"
             )
-    if not prompts:
-        raise ValueError(f"no prompts found in {path}")
     _require_unique_ids(prompts, path)
     return prompts
 
 
-def _prompt_from_entry(item, position: int) -> Prompt | None:
-    default_id = f"P{position:02d}"
-    if isinstance(item, str):
-        text = item.strip()
-        return Prompt(default_id, text[:60], text) if text else None
-    if not isinstance(item.get("prompt"), str):
-        raise ValueError(
-            f"catalogue entry {position} is missing a string "
-            f"'prompt' field"
-        )
-    return Prompt(
-        id=str(item.get("id") or default_id),
-        title=str(item.get("title") or item["prompt"][:60]),
-        prompt=item["prompt"],
-    )
-
-
 def _require_unique_ids(prompts: list[Prompt], path: Path) -> None:
-    seen, duplicates = set(), set()
-    for prompt in prompts:
-        if prompt.id in seen:
-            duplicates.add(prompt.id)
-        seen.add(prompt.id)
-    if duplicates:
-        raise ValueError(
-            f"duplicate prompt ids in {path}: {sorted(duplicates)}"
-        )
+    seen: set[str] = set()
+    dups: set[str] = set()
+    for p in prompts:
+        if p.id in seen:
+            dups.add(p.id)
+        seen.add(p.id)
+    if dups:
+        raise ValueError(f"duplicate prompt ids in {path}: {sorted(dups)}")
 
 
-def _coerce_int(value) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+def load_annotated_catalog(path) -> dict[str, dict]:
+    """Index the annotated catalog by paper stem (its file name minus
+    ``.pdf``). The join for doi/citations/journal onto each record.
 
-
-def load_catalog_data(path) -> dict[str, dict]:
-    """Index the enriched data catalogue by PDF file name.
-
-    The input is the last data-prep output (arxiv metadata + S2 + PDF
-    links, one JSON object per line); each row's ``pdf_path`` basename
-    is the join key, since it records the exact file name.
+    The annotated row's ``paper_id`` is already the file stem, so the
+    key is exactly what the paper's PDF/text file is named. An empty
+    result (missing file, or rows without a paper_id) nulls every
+    record's metadata — so return a flag-free dict and let the caller log
+    the count.
     """
     if path is None:
         return {}
     path = Path(path)
     if not path.is_file():
-        print(f"warning: catalogue data not found: {path}")
+        print(f"warning: annotated catalogue not found: {path}")
         return {}
     return {
-        Path(row["pdf_path"]).name: row
-        for row in iter_jsonl(path)
-        if row.get("pdf_path")
+        row["paper_id"]: row for row in read_jsonl(path) if row.get("paper_id")
     }
+
+
+def _metadata_for(row: dict) -> dict:
+    """The catalogue-derived fields on one record (doi/citations/journal).
+    Empty strings become None so a missing venue never serialises as ''."""
+    return {
+        "doi": (row.get("doi") or None),
+        "citations": coerce_int(row.get("citation_count")),
+        "journal": (row.get("journal") or None),
+        "journal_sjr": coerce_float(row.get("journal_sjr")),
+        "journal_sjr_quartile": coerce_int(row.get("journal_sjr_quartile")),
+        "journal_category": (row.get("journal_category") or None),
+    }
+
+
+def refresh_catalog_metadata(
+    records: dict[str, EvaluationRecord],
+    catalogue: dict[str, dict],
+    out=print,
+) -> set[str]:
+    """Fill catalogue-derived fields on records missing them.
+
+    A pair already in evaluations.jsonl is a resume skip, so it keeps
+    whatever shape it was written with. If the catalog gained fields
+    since (say, the SCImago journal columns) or an older code version
+    left them null, the skipped record would stay stale forever. This
+    copies any catalogue value onto a record whose field is still None
+    — never the reverse, so it is idempotent and cannot stomp existing
+    data. Returns the feedback_ids touched.
+    """
+    changed: set[str] = set()
+    for rec in records.values():
+        row = catalogue.get(rec.paper_id)
+        if not row:
+            continue
+        updates = _metadata_for(row)
+        for key, value in updates.items():
+            if value is not None and getattr(rec, key) is None:
+                setattr(rec, key, value)
+                changed.add(rec.feedback_id)
+    if changed:
+        out(
+            f"refreshed {len(changed)} existing record(s) from the "
+            "catalogue (doi/citations/journal) without re-running the agent"
+        )
+    return changed
 
 
 def coerce_score(value) -> float | int | None:
@@ -191,11 +205,11 @@ def coerce_score(value) -> float | int | None:
 
 
 def extract_scores(text: str) -> tuple[dict | None, str]:
-    """Pull the last fenced ```json scores block out of agent text.
+    """Pull the last fenced scores block out of agent text.
 
     Returns (scores, body_without_block). The scores dict always carries
-    all of SCORE_KEYS (missing values are None); None overall means no
-    valid scores block was found.
+    every SCORE_KEY (missing values None); None overall means no valid
+    scores block was found.
     """
     for match in reversed(list(JSON_BLOCK_RE.finditer(text))):
         try:
@@ -214,12 +228,12 @@ def extract_scores(text: str) -> tuple[dict | None, str]:
 
 
 def validate_feedback(record: EvaluationRecord) -> list[dict]:
-    """HOOK: check a result record against the requested format.
+    """Hook: check a result record against the expected format.
 
-    Returns [{"kind", "detail"}] issues; empty means acceptable. The
-    pipeline logs and stores issues but keeps the record, so a stricter
-    validator can replace this function without touching the writer.
-    Extend the checks below as the feedback spec grows.
+    Returns a list of `{"kind", "detail"}` issues; empty means
+    acceptable. The pipeline logs and stores issues but keeps the record,
+    so any stricter validator can replace this function without touching
+    the writer.
     """
     issues: list[dict] = []
     if not record.feedback.strip():
@@ -230,8 +244,7 @@ def validate_feedback(record: EvaluationRecord) -> list[dict]:
             issues.append(
                 {
                     "kind": "missing-score",
-                    "detail": f"{key} is missing "
-                    f"(no parseable scores block)",
+                    "detail": f"{key} is missing (no parseable scores block)",
                 }
             )
         elif not is_number(value):
@@ -241,7 +254,7 @@ def validate_feedback(record: EvaluationRecord) -> list[dict]:
                     "detail": f"{key} not numeric: {value!r}",
                 }
             )
-    for key in ("originality_score", "overall_paper_score"):
+    for key in SCORE_KEYS:
         value = getattr(record, key)
         if is_number(value) and not 0 <= value <= 5:
             issues.append(
@@ -262,16 +275,16 @@ def build_agent_options(
         allowed_tools=["Read", "Grep", "Glob", "Bash"],
         # The SDK reads the CLI's NDJSON stdout with a 1 MB per-message
         # buffer by default; a large paper read back as one tool result
-        # exceeds it and raises CLIJSONDecodeError. Papers go to ~13 MB.
+        # exceeds it. Papers can run to ~13 MB of text.
         max_buffer_size=64 * 1024 * 1024,
-        # The CLI logs "unrecognized_model" for proxy model ids even when
-        # routing works; drop just those lines, pass the rest through.
         stderr=_forward_stderr,
         env={"IS_SANDBOX": "1"},
     )
 
 
 def _forward_stderr(line: str) -> None:
+    # The CLI logs "unrecognized_model" for proxy model ids even when
+    # routing works; drop just those lines, pass the rest through.
     if "unrecognized_model" not in line:
         print(f"[claude] {line}", file=sys.stderr)
 
@@ -306,7 +319,7 @@ def evaluate_one(
 
     text_chunks: list[str] = []
     failed = False
-    subtype: str = ""
+    subtype = ""
     errors: list[str] = []
 
     async def run() -> None:
@@ -331,7 +344,7 @@ def evaluate_one(
         warnings.append(f"agent failed: subtype={subtype}; errors={errors}")
     text = "\n\n".join(text_chunks).strip()
     if not text:
-        raise RuntimeError("agent produced no output " f"(subtype={subtype})")
+        raise RuntimeError(f"agent produced no output (subtype={subtype})")
     return text, warnings
 
 
@@ -344,21 +357,34 @@ def score_line(record: EvaluationRecord) -> str:
     return f"> scores: {values}"
 
 
-def _feedback_meta_header(
+def _meta_header(
     paper_id: str,
-    doi: str | None,
     model: str,
-    citations: int | None = None,
-) -> str:
-    """The ``- DOI:``/``- Citations:``/``- Model:`` meta block under the
-    title (skipped by the section parser)."""
+    doi: str | None,
+    citations: int | None,
+    journal: str | None,
+    journal_sjr: float | None,
+    journal_sjr_quartile: int | None,
+) -> list[str]:
+    """The ``- DOI:``/``- Journal:``/``- Citations:``/``- Model:`` meta
+    block under the title (skipped by any section parser)."""
+    sjr = journal_sjr
     lines = [f"# Feedback: {paper_id}", ""]
+    quartile = journal_sjr_quartile
     if doi:
         lines.append(f"- DOI: {doi}")
+    if journal:
+        line = f"- Journal: {journal}"
+        if quartile is not None:
+            suffix = f" (SCImago Q{quartile}"
+            if sjr:
+                suffix += f", SJR {format(sjr, 'g')}"
+            line += suffix + ")"
+        lines.append(line)
     if citations is not None:
         lines.append(f"- Citations: {citations}")
     lines += [f"- Model: {model}", ""]
-    return "\n".join(lines)
+    return lines
 
 
 def render_feedback_file(
@@ -369,15 +395,24 @@ def render_feedback_file(
     model: str,
     doi: str | None = None,
     citations: int | None = None,
+    journal: str | None = None,
+    journal_sjr: float | None = None,
+    journal_sjr_quartile: int | None = None,
 ) -> str:
     """Markdown for one paper's feedback file: one section per prompt,
     body from this run's records; failed pairs get a retry note."""
     by_feedback_id = {
-        record.feedback_id: record
-        for record in records
-        if record.paper_id == paper_id
+        r.feedback_id: r for r in records if r.paper_id == paper_id
     }
-    lines = _feedback_meta_header(paper_id, doi, model, citations).split("\n")
+    lines = _meta_header(
+        paper_id,
+        model,
+        doi,
+        citations,
+        journal,
+        journal_sjr,
+        journal_sjr_quartile,
+    )
     for prompt in prompts:
         feedback_id = f"{paper_id}-{prompt.id}"
         lines += [f"## [{feedback_id}] {prompt.title}", ""]
@@ -401,7 +436,7 @@ def run(
     catalog,
     feedback_dir,
     model,
-    data_catalog=None,
+    annotated_catalog=None,
     text_dir=None,
     resume: bool = False,
     cwd: str = ".",
@@ -417,25 +452,37 @@ def run(
     papers = discover_papers(papers_dir)
     prompts = load_catalog(catalog)
     system_prompt = load_system_prompt(system)
-    catalogue = load_catalog_data(data_catalog)
+    catalogue = load_annotated_catalog(annotated_catalog)
+
+    # Log the join loudly: a missing file / wrong path / rows without a
+    # paper_id all yield an empty catalogue and silently null every
+    # record's doi/citations.
+    out(f"catalogue: {len(catalogue)} row(s) loaded")
+    unmatched = [p.name for p in papers if p.stem not in catalogue]
+    if unmatched:
+        out(
+            f"warning: {len(unmatched)} paper(s) have no catalogue row "
+            f"(doi/citations will be null), e.g. {unmatched[:3]}"
+        )
 
     feedback_dir = Path(feedback_dir)
     feedback_dir.mkdir(parents=True, exist_ok=True)
     results_file = feedback_dir / "evaluations.jsonl"
 
-    records: dict[str, EvaluationRecord] = {
-        rec.feedback_id: rec
-        for rec in (
-            EvaluationRecord(
-                **{
-                    k: v
-                    for k, v in stored.items()
-                    if k in EvaluationRecord.__dataclass_fields__
-                }
-            )
-            for stored in iter_jsonl(results_file)
+    # resume: a pair already in evaluations.jsonl is skipped — re-running
+    # is idempotent and a killed run continues where it left off.
+    field_names = set(EvaluationRecord.__dataclass_fields__)
+    records: dict[str, EvaluationRecord] = {}
+    for stored in read_jsonl(results_file):
+        rec = EvaluationRecord(
+            **{k: v for k, v in stored.items() if k in field_names}
         )
-    }
+        records[rec.feedback_id] = rec
+    # The catalog may have gained fields since these records were written
+    # (or an older code version left them null); a skipped pair never
+    # re-runs the agent, so patch the missing values now. The file is
+    # rewritten from the in-memory dict at the end.
+    refresh_catalog_metadata(records, catalogue, out)
     failed_pairs: set[tuple[str, str]] = set()
 
     options = build_agent_options(
@@ -448,31 +495,30 @@ def run(
 
     for paper in papers:
         paper_id = paper.stem
-        row = catalogue.get(paper.name) or {}
-        # the catalogue (acquisition pipeline) is the DOI authority; fall
-        # back to scanning the PDF's first pages when no row is linked
-        doi = row.get("doi") or extract_doi(paper)
-        citations = _coerce_int(row.get("citation_count"))
-        # pass the model the text extraction if it exists, else the PDF.
-        # The path is handed to the agent as an absolute path so it reads
-        # regardless of the session's working directory.
+        row = catalogue.get(paper_id) or {}
+        meta = _metadata_for(row)
+        # fall back to scanning the PDF's first pages when no row carries a
+        # doi (an annotated row whose doi is null still has a PDF)
+        if not meta["doi"]:
+            meta["doi"] = extract_doi(paper)
+        # pass the model the text extraction if it exists, else the PDF
         read_ref = str(paper)
         if text_dir is not None:
-            text_path = Path(text_dir) / f"{paper.name}.txt"
+            text_path = Path(text_dir) / f"{paper.stem}.txt"
             if text_path.is_file():
                 read_ref = str(text_path)
         out(
             f"== {paper.name} -> {paper_id}.md"
-            + (f"  doi={doi}" if doi else "")
-            + (f"  citations={citations}" if citations is not None else "")
+            + (f"  doi={meta['doi']}" if meta["doi"] else "")
+            + (
+                f"  citations={meta['citations']}"
+                if meta["citations"] is not None
+                else ""
+            )
             + ("" if read_ref.endswith(".pdf") else "  (text)")
         )
         for prompt in prompts:
             feedback_id = f"{paper_id}-{prompt.id}"
-            # records was loaded from evaluations.jsonl (which this run
-            # also appends to), so any pair already done is a resume skip
-            # — re-running is idempotent and a killed run continues where
-            # it left off. (The resume flag remains for clarity/compat.)
             if feedback_id in records:
                 out(f"   [skip] {feedback_id}")
                 continue
@@ -487,16 +533,14 @@ def run(
             scores, body = extract_scores(text)
             new_record = EvaluationRecord(
                 paper_id=paper_id,
-                doi=doi,
                 prompt_id=prompt.id,
                 feedback_id=feedback_id,
                 feedback=body,
-                # extract_scores always fills every SCORE_KEY (missing -> None)
                 **{key: (scores or {}).get(key) for key in SCORE_KEYS},
                 prompt_title=prompt.title,
                 model=model,
                 created_at=utc_now_iso(),
-                citations=citations,
+                **meta,
                 warnings=warnings,
             )
             new_record.format_issues = validate_feedback(new_record)
@@ -505,9 +549,7 @@ def run(
                     f"   [warn] {feedback_id}: {issue['kind']}: "
                     f"{issue['detail']}"
                 )
-
             records[feedback_id] = new_record
-            # persist this record immediately so a killed run resumes cleanly
             append_jsonl(results_file, asdict(new_record))
             out(
                 f"   [ok  ] {feedback_id}: {len(body)} chars in "
@@ -522,16 +564,32 @@ def run(
                 records.values(),
                 failed_pairs,
                 model,
-                doi=doi,
-                citations=citations,
+                doi=meta["doi"],
+                citations=meta["citations"],
+                journal=meta["journal"],
+                journal_sjr=meta["journal_sjr"],
+                journal_sjr_quartile=meta["journal_sjr_quartile"],
             ),
         )
 
-    # evaluations.jsonl is appended to as each record completes (see
-    # loop above) and already holds every record, old and new; there is
-    # no end-of-run rewrite to lose on a kill.
+    # Persist the whole set, keyed by feedback_id (latest wins), so the
+    # on-disk file matches what the .md renders and what embed compares.
+    write_text_atomic(
+        results_file, dump_jsonl(asdict(r) for r in records.values())
+    )
     out(
         f"\nDone. Failed: {len(failed_pairs)}; {len(records)} records in "
         f"{results_file}"
     )
     return 1 if failed_pairs else 0
+
+
+def discover_papers(directory) -> list[Path]:
+    """Sorted ``*.pdf`` files in *directory*; raises if none found."""
+    d = Path(directory)
+    if not d.is_dir():
+        raise FileNotFoundError(f"papers directory not found: {d}")
+    pdfs = sorted(d.glob("*.pdf"))
+    if not pdfs:
+        raise FileNotFoundError(f"no PDFs found in {d}")
+    return pdfs

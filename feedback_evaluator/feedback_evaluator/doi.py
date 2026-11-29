@@ -6,13 +6,14 @@ few pages are read. Preprints without a DOI (arXiv-only) yield None.
 
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
 
 from pypdf import PdfReader
 
-logging.getLogger("pypdf").setLevel(logging.ERROR)  # quiet font warnings
+from .common import quiet_pypdf
+
+quiet_pypdf()  # quiet pypdf's font warnings (shared with extract)
 
 #: A bare DOI token: 10. + 4-9 digit registrant + "/" + non-space suffix.
 DOI_RE = re.compile(r"(10\.\d{4,9}/[^\s\"'<>\[\]{}|()]+)")
